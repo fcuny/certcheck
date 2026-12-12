@@ -1,6 +1,10 @@
 package main
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/mldsa"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -10,6 +14,8 @@ import (
 	"os"
 	"runtime"
 	"runtime/debug"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -22,12 +28,13 @@ const (
 )
 
 type Config struct {
-	Domain   string
-	Port     int
-	Insecure bool
-	Format   OutputFormat
-	Timeout  time.Duration
-	WarnDays int
+	Domain     string
+	Port       int
+	Insecure   bool
+	Format     OutputFormat
+	Timeout    time.Duration
+	WarnDays   int
+	FailP256CA bool
 }
 
 func main() {
@@ -41,6 +48,7 @@ func main() {
 	flag.StringVar(&formatStr, "format", "short", "Output format (short|long|json)")
 	flag.DurationVar(&config.Timeout, "timeout", 10*time.Second, "Connection timeout")
 	flag.IntVar(&config.WarnDays, "warn-days", 0, "Exit with status 2 if certificate expires within this many days (0 disables)")
+	flag.BoolVar(&config.FailP256CA, "fail-p256-ca", false, "Exit with status 2 if every verified chain has a CA with an ECDSA P-256 key")
 	flag.BoolVar(&showVersion, "version", false, "Print the version and the Go toolchain it was built with, then exit")
 	flag.Parse()
 
@@ -71,16 +79,29 @@ func main() {
 		os.Exit(1)
 	}
 
-	cert, err := getCertificate(config.Domain, config.Port, config.Insecure, nil, config.Timeout)
+	// Without verification there is no chain to a trusted root to judge.
+	if config.FailP256CA && config.Insecure {
+		fmt.Fprintf(os.Stderr, "Error: -fail-p256-ca needs a verified chain and cannot be used with -insecure\n")
+		os.Exit(1)
+	}
+
+	chains, err := getChains(config.Domain, config.Port, config.Insecure, nil, config.Timeout)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
 
-	printCertificate(cert, config.Format)
+	printCertificate(chains, !config.Insecure, config.Format)
 
-	remainingDays := int(time.Until(cert.NotAfter).Hours() / 24)
-	os.Exit(exitCodeForExpiry(remainingDays, config.WarnDays))
+	remainingDays := int(time.Until(chains[0][0].NotAfter).Hours() / 24)
+	exitCode := exitCodeForExpiry(remainingDays, config.WarnDays)
+	if config.FailP256CA {
+		if cas := blockingP256CAs(chains); len(cas) > 0 {
+			fmt.Fprintf(os.Stderr, "error: every verified chain has a CA with a P-256 key: %s\n", strings.Join(cas, "; "))
+			exitCode = 2
+		}
+	}
+	os.Exit(exitCode)
 }
 
 // versionString describes the build from the information the Go toolchain
@@ -132,10 +153,37 @@ func exitCodeForExpiry(remainingDays int, warnDays int) int {
 	return 0
 }
 
-// getCertificate returns the leaf certificate presented by domain:port. It
-// verifies the chain against roots, or against the system roots when roots is
-// nil, unless insecure is set.
-func getCertificate(domain string, port int, insecure bool, roots *x509.CertPool, timeout time.Duration) (*x509.Certificate, error) {
+// blockingP256CAs returns the subjects of the CAs with an ECDSA P-256 key when
+// every chain has one, and nil when at least one chain has none. Chrome plans
+// to stop trusting such chains, but one chain without a P-256 CA is enough for
+// it to accept the certificate. The key of the leaf, the first certificate of
+// each chain, does not matter.
+func blockingP256CAs(chains [][]*x509.Certificate) []string {
+	var subjects []string
+	for _, chain := range chains {
+		clean := true
+		for _, ca := range chain[1:] {
+			if key, ok := ca.PublicKey.(*ecdsa.PublicKey); !ok || key.Curve != elliptic.P256() {
+				continue
+			}
+			clean = false
+			if subject := ca.Subject.String(); !slices.Contains(subjects, subject) {
+				subjects = append(subjects, subject)
+			}
+		}
+		if clean {
+			return nil
+		}
+	}
+	return subjects
+}
+
+// getChains returns the certificate chains for domain:port, each starting with
+// the leaf. It verifies them against roots, or against the system roots when
+// roots is nil. There can be several verified chains when CAs are cross-signed.
+// When insecure is set it verifies nothing and returns one chain, the
+// certificates as the server sent them.
+func getChains(domain string, port int, insecure bool, roots *x509.CertPool, timeout time.Duration) ([][]*x509.Certificate, error) {
 	address := fmt.Sprintf("%s:%d", domain, port)
 
 	tlsConfig := &tls.Config{
@@ -156,22 +204,24 @@ func getCertificate(domain string, port int, insecure bool, roots *x509.CertPool
 		}
 	}()
 
-	certs := conn.ConnectionState().PeerCertificates
-	if len(certs) == 0 {
+	state := conn.ConnectionState()
+	if len(state.PeerCertificates) == 0 {
 		return nil, fmt.Errorf("no certificate found for %s", domain)
 	}
-
-	return certs[0], nil
+	if insecure {
+		return [][]*x509.Certificate{state.PeerCertificates}, nil
+	}
+	return state.VerifiedChains, nil
 }
 
-func printCertificate(cert *x509.Certificate, format OutputFormat) {
+func printCertificate(chains [][]*x509.Certificate, verified bool, format OutputFormat) {
 	switch format {
 	case FormatShort:
-		printShort(cert)
+		printShort(chains[0][0])
 	case FormatLong:
-		printLong(cert)
+		printLong(chains, verified)
 	case FormatJSON:
-		printJSON(cert)
+		printJSON(chains, verified)
 	}
 }
 
@@ -195,7 +245,8 @@ func printShort(cert *x509.Certificate) {
 	}
 }
 
-func printLong(cert *x509.Certificate) {
+func printLong(chains [][]*x509.Certificate, verified bool) {
+	cert := chains[0][0]
 	remaining := time.Until(cert.NotAfter)
 	validityDuration := cert.NotAfter.Sub(cert.NotBefore)
 
@@ -213,6 +264,37 @@ func printLong(cert *x509.Certificate) {
 
 	fmt.Println(" SANs:")
 	printSANs(cert)
+
+	source := "verified"
+	if !verified {
+		source = "sent by the server, not verified"
+	}
+	for i, chain := range chains {
+		fmt.Printf(" chain %d (%s):\n", i+1, source)
+		for _, c := range chain {
+			subject := c.Subject.String()
+			if subject == "" {
+				subject = "<no name>"
+			}
+			fmt.Printf("  %s: %s, expires %s\n", keyType(c), subject, c.NotAfter.Format(time.RFC1123Z))
+		}
+	}
+}
+
+// keyType names the public key of cert with its curve or size.
+func keyType(cert *x509.Certificate) string {
+	switch key := cert.PublicKey.(type) {
+	case *ecdsa.PublicKey:
+		return key.Curve.Params().Name
+	case *rsa.PublicKey:
+		return fmt.Sprintf("RSA-%d", key.N.BitLen())
+	case *mldsa.PublicKey:
+		return key.Parameters().String()
+	}
+	if cert.PublicKeyAlgorithm == x509.UnknownPublicKeyAlgorithm {
+		return "unknown"
+	}
+	return cert.PublicKeyAlgorithm.String()
 }
 
 type CertificateInfo struct {
@@ -230,9 +312,21 @@ type CertificateInfo struct {
 	IPAddresses    []string  `json:"ipAddresses,omitempty"`
 	EmailAddresses []string  `json:"emailAddresses,omitempty"`
 	URIs           []string  `json:"uris,omitempty"`
+
+	// Chains each start with the leaf. They are the verified chains when
+	// ChainsVerified is set, otherwise the one chain the server sent.
+	ChainsVerified bool                 `json:"chainsVerified"`
+	Chains         [][]ChainCertificate `json:"chains"`
 }
 
-func buildCertificateInfo(cert *x509.Certificate) CertificateInfo {
+type ChainCertificate struct {
+	Subject  string    `json:"subject"`
+	KeyType  string    `json:"keyType"`
+	NotAfter time.Time `json:"notAfter"`
+}
+
+func buildCertificateInfo(chains [][]*x509.Certificate, verified bool) CertificateInfo {
+	cert := chains[0][0]
 	remaining := time.Until(cert.NotAfter)
 	validityDuration := cert.NotAfter.Sub(cert.NotBefore)
 
@@ -244,6 +338,17 @@ func buildCertificateInfo(cert *x509.Certificate) CertificateInfo {
 	uris := make([]string, len(cert.URIs))
 	for i, uri := range cert.URIs {
 		uris[i] = uri.String()
+	}
+
+	chainInfos := make([][]ChainCertificate, len(chains))
+	for i, chain := range chains {
+		for _, c := range chain {
+			chainInfos[i] = append(chainInfos[i], ChainCertificate{
+				Subject:  c.Subject.String(),
+				KeyType:  keyType(c),
+				NotAfter: c.NotAfter,
+			})
+		}
 	}
 
 	return CertificateInfo{
@@ -261,11 +366,13 @@ func buildCertificateInfo(cert *x509.Certificate) CertificateInfo {
 		IPAddresses:    ipAddresses,
 		EmailAddresses: cert.EmailAddresses,
 		URIs:           uris,
+		ChainsVerified: verified,
+		Chains:         chainInfos,
 	}
 }
 
-func printJSON(cert *x509.Certificate) {
-	info := buildCertificateInfo(cert)
+func printJSON(chains [][]*x509.Certificate, verified bool) {
+	info := buildCertificateInfo(chains, verified)
 
 	data, err := json.MarshalIndent(info, "", "  ")
 	if err != nil {

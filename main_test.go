@@ -2,12 +2,18 @@ package main
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -15,8 +21,10 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -80,8 +88,66 @@ func startTLSServer(t *testing.T, notAfter time.Time, san string) (int, *x509.Ce
 	roots := x509.NewCertPool()
 	roots.AddCert(leaf)
 
+	return serveTLS(t, tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}), roots
+}
+
+// startChainServer serves a P-256 leaf issued by an intermediate, itself issued
+// by a root. It returns the port and a PEM file with the root.
+func startChainServer(t *testing.T, intermediateCurve, rootCurve elliptic.Curve) (int, string) {
+	t.Helper()
+
+	issue := func(name string, curve elliptic.Curve, isCA bool, parent *x509.Certificate, parentKey *ecdsa.PrivateKey) (*x509.Certificate, *ecdsa.PrivateKey) {
+		key, err := ecdsa.GenerateKey(curve, rand.Reader)
+		if err != nil {
+			t.Fatalf("generating key: %v", err)
+		}
+		template := &x509.Certificate{
+			SerialNumber:          big.NewInt(1),
+			Subject:               pkix.Name{CommonName: name},
+			NotBefore:             time.Now().Add(-time.Hour),
+			NotAfter:              validUntil,
+			IsCA:                  isCA,
+			BasicConstraintsValid: true,
+			KeyUsage:              x509.KeyUsageCertSign,
+		}
+		if !isCA {
+			template.KeyUsage = x509.KeyUsageDigitalSignature
+			template.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+			template.IPAddresses = []net.IP{net.ParseIP(testHost)}
+		}
+		if parent == nil {
+			parent, parentKey = template, key
+		}
+		der, err := x509.CreateCertificate(rand.Reader, template, parent, &key.PublicKey, parentKey)
+		if err != nil {
+			t.Fatalf("creating certificate: %v", err)
+		}
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatalf("parsing certificate: %v", err)
+		}
+		return cert, key
+	}
+
+	root, rootKey := issue("test-root", rootCurve, true, nil, nil)
+	intermediate, intermediateKey := issue("test-intermediate", intermediateCurve, true, root, rootKey)
+	leaf, leafKey := issue(testCommonName, elliptic.P256(), false, intermediate, intermediateKey)
+
+	rootFile := filepath.Join(t.TempDir(), "root.pem")
+	if err := os.WriteFile(rootFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: root.Raw}), 0o600); err != nil {
+		t.Fatalf("writing root: %v", err)
+	}
+	port := serveTLS(t, tls.Certificate{Certificate: [][]byte{leaf.Raw, intermediate.Raw}, PrivateKey: leafKey})
+	return port, rootFile
+}
+
+// serveTLS completes handshakes with cert on the loopback interface until the
+// test ends. It returns the port.
+func serveTLS(t *testing.T, cert tls.Certificate) int {
+	t.Helper()
+
 	listener, err := tls.Listen("tcp", net.JoinHostPort(testHost, "0"), &tls.Config{
-		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+		Certificates: []tls.Certificate{cert},
 	})
 	if err != nil {
 		t.Fatalf("listening: %v", err)
@@ -106,7 +172,7 @@ func startTLSServer(t *testing.T, notAfter time.Time, san string) (int, *x509.Ce
 		wg.Wait()
 	})
 
-	return listener.Addr().(*net.TCPAddr).Port, roots
+	return listener.Addr().(*net.TCPAddr).Port
 }
 
 func isUnknownAuthority(err error) bool {
@@ -124,7 +190,7 @@ func isHostnameMismatch(err error) bool {
 	return errors.As(err, &target)
 }
 
-func TestGetCertificateVerification(t *testing.T) {
+func TestGetChainsVerification(t *testing.T) {
 	tests := []struct {
 		name        string
 		notAfter    time.Time
@@ -150,7 +216,7 @@ func TestGetCertificateVerification(t *testing.T) {
 				roots = serverRoots
 			}
 
-			cert, err := getCertificate(testHost, port, tt.insecure, roots, 5*time.Second)
+			chains, err := getChains(testHost, port, tt.insecure, roots, 5*time.Second)
 
 			if tt.wantErr != nil {
 				if err == nil {
@@ -164,10 +230,11 @@ func TestGetCertificateVerification(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
+			cert := chains[0][0]
 			if cert.Subject.CommonName != testCommonName {
 				t.Errorf("CommonName = %q, want %q", cert.Subject.CommonName, testCommonName)
 			}
-			if got := buildCertificateInfo(cert).Expired; got != tt.wantExpired {
+			if got := buildCertificateInfo(chains, !tt.insecure).Expired; got != tt.wantExpired {
 				t.Errorf("Expired = %v, want %v", got, tt.wantExpired)
 			}
 		})
@@ -176,7 +243,7 @@ func TestGetCertificateVerification(t *testing.T) {
 
 // The listener never accepts or writes, so the handshake stalls until the
 // timeout fires. The timeout covers the connect and the handshake together.
-func TestGetCertificateTimeout(t *testing.T) {
+func TestGetChainsTimeout(t *testing.T) {
 	listener, err := net.Listen("tcp", net.JoinHostPort(testHost, "0"))
 	if err != nil {
 		t.Fatalf("listening: %v", err)
@@ -186,14 +253,14 @@ func TestGetCertificateTimeout(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := getCertificate(testHost, port, false, nil, 100*time.Millisecond)
+		_, err := getChains(testHost, port, false, nil, 100*time.Millisecond)
 		done <- err
 	}()
 
 	select {
 	case err = <-done:
 	case <-time.After(10 * time.Second):
-		t.Fatal("getCertificate did not honor its timeout")
+		t.Fatal("getChains did not honor its timeout")
 	}
 
 	var netErr net.Error
@@ -291,6 +358,177 @@ func TestCLI(t *testing.T) {
 			}
 			if !strings.Contains(stderr, tt.wantStderr) {
 				t.Errorf("stderr missing %q:\n%s", tt.wantStderr, stderr)
+			}
+		})
+	}
+}
+
+func TestCLIFailP256CA(t *testing.T) {
+	p256, p384 := elliptic.P256(), elliptic.P384()
+	const failure = "error: every verified chain has a CA with a P-256 key: "
+
+	tests := []struct {
+		name         string
+		intermediate elliptic.Curve
+		root         elliptic.Curve
+		args         []string
+		wantExit     int
+		wantStderr   string
+	}{
+		{name: "P-256 leaf under P-384 CAs passes", intermediate: p384, root: p384, args: []string{"-fail-p256-ca"}},
+		{name: "P-256 intermediate fails", intermediate: p256, root: p384, args: []string{"-fail-p256-ca"}, wantExit: 2, wantStderr: failure + "CN=test-intermediate\n"},
+		{name: "P-256 root fails", intermediate: p384, root: p256, args: []string{"-fail-p256-ca"}, wantExit: 2, wantStderr: failure + "CN=test-root\n"},
+		{name: "P-256 intermediate passes without the flag", intermediate: p256, root: p384},
+		{name: "warn-days still applies when the chain passes", intermediate: p384, root: p384, args: []string{"-fail-p256-ca", "-warn-days", "60"}, wantExit: 2},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			port, rootFile := startChainServer(t, tt.intermediate, tt.root)
+			t.Setenv("SSL_CERT_FILE", rootFile)
+
+			stdout, stderr, exitCode := runCLI(t, append(tt.args, "-port", strconv.Itoa(port), testHost)...)
+
+			if exitCode != tt.wantExit {
+				t.Errorf("exit code = %d, want %d", exitCode, tt.wantExit)
+			}
+			if stderr != tt.wantStderr {
+				t.Errorf("stderr = %q, want %q", stderr, tt.wantStderr)
+			}
+			// The check adds to the normal output, it does not replace it.
+			if !strings.Contains(stdout, "(30 days left)") {
+				t.Errorf("stdout misses the certificate: %q", stdout)
+			}
+		})
+	}
+}
+
+func TestCLIFailP256CARejectsInsecure(t *testing.T) {
+	stdout, stderr, exitCode := runCLI(t, "-fail-p256-ca", "-insecure", testHost)
+
+	if exitCode != 1 || stdout != "" || !strings.Contains(stderr, "cannot be used with -insecure") {
+		t.Errorf("exit code = %d, stdout = %q, stderr = %q", exitCode, stdout, stderr)
+	}
+}
+
+func TestCLIChainOutput(t *testing.T) {
+	port, rootFile := startChainServer(t, elliptic.P384(), elliptic.P521())
+	t.Setenv("SSL_CERT_FILE", rootFile)
+
+	tests := []struct {
+		name         string
+		args         []string
+		wantLong     string
+		wantVerified bool
+		wantChain    []string
+	}{
+		{
+			name:         "verified chain includes the root",
+			wantLong:     " chain 1 (verified):\n  P-256: CN=" + testCommonName + ", expires ",
+			wantVerified: true,
+			wantChain:    []string{"P-256 CN=" + testCommonName, "P-384 CN=test-intermediate", "P-521 CN=test-root"},
+		},
+		{
+			name:      "insecure shows what the server sent",
+			args:      []string{"-insecure"},
+			wantLong:  " chain 1 (sent by the server, not verified):\n  P-256: CN=" + testCommonName + ", expires ",
+			wantChain: []string{"P-256 CN=" + testCommonName, "P-384 CN=test-intermediate"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			args := append(tt.args, "-port", strconv.Itoa(port), "-domain", testHost, "-format")
+
+			long, stderr, exitCode := runCLI(t, append(args, "long")...)
+			if exitCode != 0 {
+				t.Fatalf("long: exit code = %d, stderr = %q", exitCode, stderr)
+			}
+			if !strings.Contains(long, tt.wantLong) {
+				t.Errorf("long output missing %q:\n%s", tt.wantLong, long)
+			}
+
+			out, stderr, exitCode := runCLI(t, append(args, "json")...)
+			if exitCode != 0 {
+				t.Fatalf("json: exit code = %d, stderr = %q", exitCode, stderr)
+			}
+			var info CertificateInfo
+			if err := json.Unmarshal([]byte(out), &info); err != nil {
+				t.Fatalf("parsing json output: %v", err)
+			}
+			if info.ChainsVerified != tt.wantVerified {
+				t.Errorf("ChainsVerified = %v, want %v", info.ChainsVerified, tt.wantVerified)
+			}
+			if len(info.Chains) != 1 {
+				t.Fatalf("got %d chains, want 1", len(info.Chains))
+			}
+			var got []string
+			for _, c := range info.Chains[0] {
+				got = append(got, c.KeyType+" "+c.Subject)
+			}
+			if !slices.Equal(got, tt.wantChain) {
+				t.Errorf("chain = %q, want %q", got, tt.wantChain)
+			}
+		})
+	}
+}
+
+func TestBlockingP256CAs(t *testing.T) {
+	cert := func(name string, key crypto.PublicKey) *x509.Certificate {
+		return &x509.Certificate{Subject: pkix.Name{CommonName: name}, PublicKey: key}
+	}
+	p256 := &ecdsa.PublicKey{Curve: elliptic.P256()}
+	p384 := &ecdsa.PublicKey{Curve: elliptic.P384()}
+	leaf := cert("leaf", p256)
+	p256CA, p256Root := cert("p256-ca", p256), cert("p256-root", p256)
+	p384CA, rsaRoot := cert("p384-ca", p384), cert("rsa-root", &rsa.PublicKey{N: big.NewInt(1)})
+
+	tests := []struct {
+		name   string
+		chains [][]*x509.Certificate
+		want   []string
+	}{
+		{"P-256 leaf alone", [][]*x509.Certificate{{leaf}}, nil},
+		{"no P-256 CA", [][]*x509.Certificate{{leaf, p384CA, rsaRoot}}, nil},
+		{"several P-256 CAs in one chain", [][]*x509.Certificate{{leaf, p256CA, p256Root}}, []string{"CN=p256-ca", "CN=p256-root"}},
+		{"one clean chain is enough", [][]*x509.Certificate{{leaf, p384CA, p256Root}, {leaf, p384CA, rsaRoot}}, nil},
+		{"a CA shared by all chains is named once", [][]*x509.Certificate{{leaf, p256CA, p256Root}, {leaf, p256CA, rsaRoot}}, []string{"CN=p256-ca", "CN=p256-root"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := blockingP256CAs(tt.chains); !slices.Equal(got, tt.want) {
+				t.Errorf("blockingP256CAs() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestKeyType(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generating RSA key: %v", err)
+	}
+	mldsaKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("generating ML-DSA key: %v", err)
+	}
+
+	tests := []struct {
+		cert *x509.Certificate
+		want string
+	}{
+		{&x509.Certificate{PublicKey: &ecdsa.PublicKey{Curve: elliptic.P256()}}, "P-256"},
+		{&x509.Certificate{PublicKey: &rsaKey.PublicKey}, "RSA-2048"},
+		{&x509.Certificate{PublicKey: mldsaKey.PublicKey()}, "ML-DSA-65"},
+		{&x509.Certificate{PublicKey: ed25519.PublicKey{}, PublicKeyAlgorithm: x509.Ed25519}, "Ed25519"},
+		{&x509.Certificate{}, "unknown"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.want, func(t *testing.T) {
+			if got := keyType(tt.cert); got != tt.want {
+				t.Errorf("keyType() = %q, want %q", got, tt.want)
 			}
 		})
 	}
@@ -401,7 +639,7 @@ func TestBuildCertificateInfo(t *testing.T) {
 		IPAddresses:  []net.IP{net.ParseIP("192.0.2.1")},
 	}
 
-	info := buildCertificateInfo(cert)
+	info := buildCertificateInfo([][]*x509.Certificate{{cert}}, true)
 
 	if info.CommonName != "example.com" {
 		t.Errorf("CommonName = %q, want %q", info.CommonName, "example.com")
@@ -432,7 +670,7 @@ func TestBuildCertificateInfoNoCommonName(t *testing.T) {
 		NotAfter:  time.Now().Add(24 * time.Hour),
 	}
 
-	info := buildCertificateInfo(cert)
+	info := buildCertificateInfo([][]*x509.Certificate{{cert}}, true)
 
 	if info.CommonName != "<no name>" {
 		t.Errorf("CommonName = %q, want %q", info.CommonName, "<no name>")
