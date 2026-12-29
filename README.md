@@ -65,3 +65,7 @@ toolchain, so an older binary may lack them until it is rebuilt.
 ## Notes
 
 Could the same be achieved with a wrapper around `openssl` ? yes.
+
+## License
+
+BSD 3-Clause, see [LICENSE](LICENSE).
